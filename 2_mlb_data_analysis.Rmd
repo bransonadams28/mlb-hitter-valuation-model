@@ -1,0 +1,289 @@
+---
+title: "MLB Hitter Valuation Model: Exploratory Analysis Notebook"
+output: github_document
+---
+
+```{r}
+library(tidyverse)
+library(ggrepel)
+```
+
+```{r}
+salary_and_hitting_stats <- read_csv("data/cleaned_mlb_data.csv")
+```
+
+```{r}
+ggplot(salary_and_hitting_stats |> 
+         mutate(salary = salary / 1000000), aes(x = war, y = salary)) +
+  geom_point() +
+  geom_smooth(method = "lm") +
+  labs(x = "WAR",
+       y = "Annual Salary (in millions of $)",
+       title = "WAR vs. Annual Salary")
+```
+
+```{r}
+age_group <- salary_and_hitting_stats |> 
+  group_by(age) |> 
+  summarize(avg_salary = mean(salary),
+            total_players = n()) |> 
+  arrange(desc(avg_salary))
+
+#We see older players are making a lot of money, likely due to long guaranteed deals
+ggplot(age_group |> 
+         mutate(avg_salary = avg_salary / 1000000) |> 
+         filter(total_players >= 3),
+       aes(x = age, y = avg_salary)) +
+  geom_point() +
+  geom_smooth(method = "lm") +
+  labs(x = "Player Age",
+       y = "Average Annual Salary (in millions of $)",
+       title = "Player Age vs. Average Annual Salary",
+       caption = "Age groups needed a minimum of 3 observations for consideration")
+```
+
+```{r}
+year_group <- salary_and_hitting_stats |> 
+  group_by(year) |> 
+  summarize(avg_salary = mean(salary),
+            avg_war = mean(war))
+year_group
+#Salaries did not drastically change, neither did war
+```
+
+```{r}
+correlation_df <- salary_and_hitting_stats |> 
+  select(-name, -team.x, -team.y)
+cor(correlation_df)[2,]
+#This reveals that there is a somewhat moderate, positive correlation between salary and the following variables: ab, hr, ops, w_oba, w_rc, war, and age. Other variables will be plotted against salary to see if they share a nonlinear relationship
+```
+
+Let's create three unique regression models for salary. We'll use log(salary) to prevent skewing from higher salaries. (Note: Age must be included in all models, for it plays a major role in MLB contract negotiations. More information available in the README)
+
+We will also create a naive model with all variables to compare.
+
+First model is focused on reliable offense. How much is a front office willing to pay for a player based on their ability to stay healthy and offensive production?
+
+```{r}
+pure_hitting_model <- salary_and_hitting_stats |> 
+  lm(log(salary) ~ age + w_oba + ab, data = _)
+
+pure_df <- salary_and_hitting_stats |> 
+  mutate(predicted = predict(pure_hitting_model),
+         salary = log(salary)) |> 
+  select(salary, predicted) |> 
+  mutate(error = salary - predicted)
+
+pure_summary <- pure_df |> 
+  summarize(rmse = sqrt(mean(error ** 2)),
+            mape = mean(abs(error / salary)) * 100,
+            mae = mean(abs(error))) |> 
+  mutate(adj_r_squared = summary(pure_hitting_model)$adj.r.squared,
+         r_squared = summary(pure_hitting_model)$r.squared)
+```
+
+Second model is focused on overall production. How much of a premium do teams pay for additional fWAR from position players?
+
+```{r}
+war_model <- salary_and_hitting_stats |> 
+  lm(log(salary) ~ age + war, data = _)
+
+war_df <- salary_and_hitting_stats |> 
+  mutate(predicted = predict(war_model),
+         salary = log(salary)) |> 
+  select(salary, predicted) |> 
+  mutate(error = salary - predicted)
+
+war_summary <- war_df |> 
+  summarize(rmse = sqrt(mean(error ** 2)),
+            mape = mean(abs(error / salary)) * 100,
+            mae = mean(abs(error))) |> 
+  mutate(adj_r_squared = summary(war_model)$adj.r.squared,
+         r_squared = summary(war_model)$r.squared)
+```
+
+Third model is focused on advanced metrics. How do plate skills and durability affect a player's contract?
+
+```{r}
+advanced_metrics_model <- salary_and_hitting_stats |> 
+  lm(log(salary) ~ age + k_percent + bb_percent + hard_hit_percent, data = _)
+
+advanced_df <- salary_and_hitting_stats |> 
+  mutate(predicted = predict(advanced_metrics_model),
+         salary = log(salary)) |> 
+  select(salary, predicted) |> 
+  mutate(error = salary - predicted)
+
+advanced_summary <- advanced_df |> 
+  summarize(rmse = sqrt(mean(error ** 2)),
+            mape = mean(abs(error / salary)) * 100,
+            mae = mean(abs(error))) |> 
+  mutate(adj_r_squared = summary(advanced_metrics_model)$adj.r.squared,
+         r_squared = summary(advanced_metrics_model)$r.squared)
+```
+
+Now the naive model
+
+```{r}
+naive_model <- salary_and_hitting_stats |> 
+  select(-name, -team.x, -team.y) |> 
+  lm(log(salary) ~ ., data = _)
+
+naive_df <- salary_and_hitting_stats |> 
+  mutate(predicted = predict(naive_model),
+         salary = log(salary)) |> 
+  select(salary, predicted) |> 
+  mutate(error = salary - predicted)
+
+naive_summary <- naive_df |> 
+  summarize(rmse = sqrt(mean(error ** 2)),
+            mape = mean(abs(error / salary)) * 100,
+            mae = mean(abs(error))) |> 
+  mutate(adj_r_squared = summary(naive_model)$adj.r.squared,
+         r_squared = summary(naive_model)$r.squared)
+```
+
+```{r}
+summary(naive_model)
+```
+
+```{r}
+summary(pure_hitting_model)
+```
+
+Let's create graphs to visualize the differences
+
+```{r}
+results_df <- data.frame(
+  model = factor(
+    c("Naive (12 inputs)", "Pure (3 inputs)", "Advanced (4 inputs)", "WAR (2 inputs)"),
+      levels = c("Naive (12 inputs)", "Pure (3 inputs)", "Advanced (4 inputs)", "WAR (2 inputs)")),
+  adjusted_r_squared = c(naive_summary$adj_r_squared, pure_summary$adj_r_squared, advanced_summary$adj_r_squared, war_summary$adj_r_squared)
+)
+
+ggplot(results_df, aes(x= model, y = adjusted_r_squared, fill = model)) +
+  geom_col() +
+  labs(x = "Model",
+       y = "Adjusted R Squared",
+       title = "Pure Offensive Model Nearly Matches Naive Model With 9 Fewer Inputs",
+       subtitle = "Adjusted R Squared Across Different Regression Models",
+       fill = "Model") +
+  theme_bw()
+```
+
+```{r}
+coefficient_df <- data.frame(
+  stat = c(rep("w_oba", 2),rep("age", 2)),
+  model = c("Pure Model", "Naive Model"),
+  estimate = c(6.7008, -34.90, 0.1813, 0.1769),
+  std_error = c(1.0719, 15.52, 0.0102, 0.0103)
+  ) |> 
+  mutate(
+    conf_low = estimate - 1.96 * std_error,
+    conf_high = estimate + 1.96 * std_error
+  )
+
+ggplot(coefficient_df, aes(x = stat, y = estimate, color = model)) +
+  geom_hline(yintercept = 0) +
+  geom_point(position = position_dodge(width = 0.4), size = 3) +
+  geom_errorbar(
+    aes(ymin = conf_low, ymax = conf_high),
+    position = position_dodge(width = 0.4),
+    width = 0.2
+  ) +
+  labs(x = "Input Variable",
+       y = "Estimated Coefficient",
+       title = "Multicollinearity Causes Negative wOBA For Naive Model",
+       subtitle = "Regression coefficient estimates with 95% confidence intervals",
+       color = "Model") +
+  scale_x_discrete(labels = c("Age", "wOBA")) +
+  theme_bw()
+```
+
+```{r}
+data_df <- salary_and_hitting_stats |> 
+  mutate(log_salary = log(salary), 
+  predicted = predict(pure_hitting_model),
+  error = log_salary - predicted
+)
+
+overpaid_df <- data_df |> 
+  arrange(desc(error)) |> 
+  distinct(name, .keep_all = TRUE) |> 
+  slice_head(n = 5)
+
+underpaid_df <- data_df |> 
+  arrange(error) |> 
+  distinct(name, .keep_all = TRUE) |> 
+  slice_head(n = 5)
+
+outliers_df <- rbind(overpaid_df, underpaid_df)
+
+ggplot(data_df, aes(x = predicted, y = log_salary)) +
+  geom_point(alpha = .2) +
+  geom_smooth(method = "lm", se = FALSE) +
+  geom_point(data = outliers_df, color = "red") +
+  geom_text_repel(data = outliers_df, aes(label = name)) +
+  labs(x = "Predicted Salary",
+       y = "Actual Salary",
+       title = "Actual vs. Predicted Log Salary",
+       subtitle = "Using the Pure Offensive Model") +
+  theme_bw()
+```
+
+```{r}
+train_df <- salary_and_hitting_stats |>
+  filter(year %in% c(2022, 2023))
+
+test_df <- salary_and_hitting_stats |>
+  filter(year == 2024)
+
+pure_train <- lm(log(salary) ~ age + w_oba + ab, data = train_df)
+
+war_train <- lm(log(salary) ~ age + war, data = train_df)
+
+advanced_train <- lm(log(salary) ~ age + k_percent + bb_percent + hard_hit_percent, data = train_df)
+
+naive_train <- train_df |>
+  select(-name, -team.x, -team.y, -year) |>
+  lm(log(salary) ~ ., data = _)
+
+pure_test <- test_df |>
+  mutate(predicted = predict(pure_train, newdata = test_df),
+         actual = log(salary),
+         error = actual - predicted) |>
+  summarize(Model = "Pure (3 inputs)",
+            test_rmse = sqrt(mean(error^2, na.rm = TRUE)),
+            test_mape = mean(abs(error / actual), na.rm = TRUE) * 100,
+            test_mae  = mean(abs(error), na.rm = TRUE))
+
+war_test <- test_df |>
+  mutate(predicted = predict(war_train, newdata = test_df),
+         actual = log(salary),
+         error = actual - predicted) |>
+  summarize(Model = "WAR (2 inputs)",
+            test_rmse = sqrt(mean(error^2, na.rm = TRUE)),
+            test_mape = mean(abs(error / actual), na.rm = TRUE) * 100,
+            test_mae  = mean(abs(error), na.rm = TRUE))
+
+advanced_test <- test_df |>
+  mutate(predicted = predict(advanced_train, newdata = test_df),
+         actual = log(salary),
+         error = actual - predicted) |>
+  summarize(Model = "Advanced (4 inputs)",
+            test_rmse = sqrt(mean(error^2, na.rm = TRUE)),
+            test_mape = mean(abs(error / actual), na.rm = TRUE) * 100,
+            test_mae  = mean(abs(error), na.rm = TRUE))
+
+naive_test <- test_df |>
+  mutate(predicted = predict(naive_train, newdata = test_df),
+         actual = log(salary),
+         error = actual - predicted) |> 
+  summarize(Model = "Naive (11 inputs)",
+            test_rmse = sqrt(mean(error^2, na.rm = TRUE)),
+            test_mape = mean(abs(error / actual), na.rm = TRUE) * 100,
+            test_mae  = mean(abs(error), na.rm = TRUE))
+
+test_comparison <- rbind(naive_test, pure_test, advanced_test, war_test)
+test_comparison
+```
